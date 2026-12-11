@@ -410,65 +410,49 @@ def _active_portfolio_dir() -> Path:
     return dataset_dir
 
 
-@app.get("/farmers/{farmer_id}/images", tags=["Farmers"])
-def get_farmer_claim_images(farmer_id: str):
-    """List Rice/Maize crop-health samples assigned to a demo farmer profile."""
-    dataset_dir = _active_portfolio_dir()
-    claims_path = dataset_dir / "claims.csv"
-    if not claims_path.is_file():
-        return {"farmer_id": farmer_id, "images": []}
+@app.get("/claims/{claim_id}/crop-health", tags=["Claims", "Computer Vision"])
+def get_claim_crop_health_image(claim_id: str):
+    """Return a crop-matched ICAR reference image for a Rice/Maize claim."""
+    raw = get_claim_by_id_or_404(claim_id)
+    crop = str(raw.get("crop_type", "")).strip()
+    if crop.casefold() not in {"rice", "maize"}:
+        raise HTTPException(status_code=404, detail="Crop-health reference photos are available for Rice and Maize claims only.")
 
-    claims = pd.read_csv(claims_path, dtype=str, keep_default_na=False)
-    farmer_claims = claims.loc[claims["farmer_id"].astype(str) == farmer_id]
-    if farmer_claims.empty:
-        raise HTTPException(status_code=404, detail="Farmer is not part of the active portfolio.")
-    images = []
-
-    farmer_scores = [
-        float(claim.get("risk_score", 0.0))
-        for claim in MOCK_CLAIMS_RAW
-        if str(claim.get("farmer_id", "")) == farmer_id
-    ]
-    average_risk = sum(farmer_scores) / len(farmer_scores) if farmer_scores else None
-    risk_tier = "investigate" if average_risk is not None and average_risk >= 70 else (
-        "review" if average_risk is not None and average_risk >= 40 else "safe"
-    )
-    showcase_assigned = False
+    risk_score, risk_tier, _ = compute_claim_risk(raw)
+    target_status = "Healthy" if risk_score >= 70 else "Disease or pest detected"
     results_path = DATASET_UPLOAD_ROOT / "cv_health_demo" / "results.json"
-    if average_risk is not None and results_path.is_file():
-        try:
-            with results_path.open("r", encoding="utf-8") as handle:
-                examples = json.load(handle).get("examples", [])
-        except (OSError, json.JSONDecodeError):
-            examples = []
-        # The requested showcase mapping is intentionally inverse: lower-risk
-        # claim portfolios receive affected crop samples; investigate-tier
-        # portfolios receive healthy samples. This is a demo assignment, not a
-        # relationship inferred by either model.
-        target_status = "Healthy" if average_risk >= 70 else "Disease or pest detected"
-        eligible = [example for example in examples if example.get("status") == target_status]
-        if eligible:
-            sample_index = sum((index + 1) * ord(char) for index, char in enumerate(farmer_id)) % len(eligible)
-            example = eligible[sample_index]
-            images.append({
-                "claim_id": None,
-                "crop_type": example.get("crop", "Crop"),
-                "image_url": f"/cv-health/demo/images/{example.get('image_name', '')}",
-                "source": "risk_banded_showcase_sample",
-                "status": example.get("status"),
-                "condition": example.get("condition"),
-                "confidence": example.get("confidence"),
-                "risk_score": round(average_risk, 1),
-                "risk_tier": risk_tier,
-            })
-            showcase_assigned = True
+    if not results_path.is_file():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Crop-health reference images are not prepared.")
+    try:
+        with results_path.open("r", encoding="utf-8") as handle:
+            examples = json.load(handle).get("examples", [])
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=500, detail="Crop-health reference images could not be read.") from exc
 
+    eligible = [
+        example for example in examples
+        if str(example.get("crop", "")).casefold() == crop.casefold()
+        and example.get("status") == target_status
+        and example.get("prediction_correct") is True
+    ]
+    if not eligible:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"No verified {crop} {target_status.lower()} reference image is available.")
+
+    # Stable per-claim rotation preserves crop and true class while avoiding one repeated photo.
+    sample_index = sum((index + 1) * ord(char) for index, char in enumerate(claim_id)) % len(eligible)
+    example = eligible[sample_index]
     return {
-        "farmer_id": farmer_id,
-        "risk_score": round(average_risk, 1) if average_risk is not None else None,
+        "claim_id": claim_id,
+        "crop_type": crop,
+        "risk_score": round(float(risk_score), 1),
         "risk_tier": risk_tier,
-        "showcase_image_assigned": showcase_assigned,
-        "images": images,
+        "status": target_status,
+        "condition": example.get("condition"),
+        "confidence": example.get("confidence"),
+        "reference_label": example.get("reference_label"),
+        "image_url": f"/cv-health/demo/images/{example.get('image_name', '')}",
+        "source": "ICAR Rice and Maize dataset reference image; selected for risk-banded demo presentation",
+        "assignment_note": "This reference photo is assigned by the claim risk band for demonstration. It was not uploaded with or analyzed as evidence for this claim.",
     }
 
 
@@ -652,11 +636,38 @@ async def analyze_uploaded_dataset(
     )
     modality_status = metrics.get("multimodal", {})
     if modality_status:
+        branches = modality_status.get("branches", {})
+        cv_metrics = branches.get("cv", {})
+        cv_test = cv_metrics.get("test") or {}
         log_dataset_progress(
             f"[dataset {dataset_id}] Multimodal status: "
-            f"NLP={modality_status.get('branches', {}).get('nlp', {}).get('status', 'unavailable')}, "
-            f"CV={modality_status.get('branches', {}).get('cv', {}).get('status', 'unavailable')}, "
+            f"NLP={branches.get('nlp', {}).get('status', 'unavailable')}, "
+            f"CV={cv_metrics.get('status', 'unavailable')}, "
             f"fusion={modality_status.get('fusion', {}).get('status', 'not_run')}."
+        )
+        if cv_test:
+            log_dataset_progress(
+                f"[dataset {dataset_id}] CV TEST RESULTS: {cv_test.get('claims', 0)} held-out claims; "
+                f"synthetic-label evaluation: F1={cv_test.get('f1', 0):.3f}, "
+                f"AUC={cv_test.get('auc', 0):.3f}, "
+                f"precision={cv_test.get('precision', 0):.3f}, "
+                f"recall={cv_test.get('recall', 0):.3f}."
+            )
+            for feature_set in ("image_only", "resnet50_only"):
+                feature_test = (cv_metrics.get(feature_set) or {}).get("test") or {}
+                if feature_test:
+                    log_dataset_progress(
+                        f"[dataset {dataset_id}] CV {feature_set.replace('_', ' ').upper()}: "
+                        f"F1={feature_test.get('f1', 0):.3f}, "
+                        f"AUC={feature_test.get('auc', 0):.3f}, "
+                        f"precision={feature_test.get('precision', 0):.3f}, "
+                        f"recall={feature_test.get('recall', 0):.3f}."
+                    )
+        fusion = modality_status.get("fusion", {})
+        log_dataset_progress(
+            f"[dataset {dataset_id}] Dashboard risk scores use "
+            f"{fusion.get('final_score_source', 'GraphSAGE')} "
+            f"(fusion {fusion.get('status', 'not_run')})."
         )
     try:
         activate_dataset(str(dataset_dir))

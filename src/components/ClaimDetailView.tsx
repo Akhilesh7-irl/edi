@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { useClaims } from '../context/ClaimsContext';
 import {
   Network,
@@ -14,8 +15,20 @@ import {
   X,
   ShieldCheck,
   Info,
-  Scale
+  Image as ImageIcon,
 } from 'lucide-react';
+
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+
+type CropHealthReference = {
+  crop_type: string;
+  risk_score: number;
+  status: string;
+  condition: string;
+  confidence: number;
+  image_url: string;
+  assignment_note: string;
+};
 
 /**
  * Formats a raw number as INR currency.
@@ -44,6 +57,34 @@ function formatPercent(value: any) {
 export function ClaimDetailView() {
   const { state, selectClaim, togglePinClaim, setInvestigatorNotes } = useClaims();
   const selectedClaim = state.claims.find((c) => c.metadata.claimId === state.selectedClaimId);
+  const [cropHealthReference, setCropHealthReference] = useState<CropHealthReference | null>(null);
+  const [cropHealthLoading, setCropHealthLoading] = useState(false);
+  const [cropHealthError, setCropHealthError] = useState('');
+
+  useEffect(() => {
+    const claimId = selectedClaim?.metadata.claimId;
+    const crop = selectedClaim?.metadata.cropType?.toLowerCase();
+    setCropHealthReference(null);
+    setCropHealthError('');
+    if (!claimId || (crop !== 'rice' && crop !== 'maize')) {
+      setCropHealthLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setCropHealthLoading(true);
+    fetch(`${API_BASE_URL}/claims/${encodeURIComponent(claimId)}/crop-health`, { signal: controller.signal })
+      .then(async (response) => {
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.detail || `Could not load crop reference image (${response.status}).`);
+        return body as CropHealthReference;
+      })
+      .then(setCropHealthReference)
+      .catch((error) => {
+        if (error.name !== 'AbortError') setCropHealthError(error instanceof Error ? error.message : 'Could not load crop reference image.');
+      })
+      .finally(() => { if (!controller.signal.aborted) setCropHealthLoading(false); });
+    return () => controller.abort();
+  }, [selectedClaim?.metadata.claimId, selectedClaim?.metadata.cropType]);
 
   const handleClose = () => {
     selectClaim(null);
@@ -59,7 +100,7 @@ export function ClaimDetailView() {
           No Claim Selected
         </h3>
         <p className="text-xs text-app-muted mt-1.5 max-w-sm">
-          Select an agricultural insurance claim from the triage ledger to inspect GNN network topology and symbolic logical proofs.
+          Select an agricultural insurance claim from the triage ledger to inspect its model evidence and network topology.
         </p>
 
         <div className="mt-6 flex items-center gap-3">
@@ -68,25 +109,19 @@ export function ClaimDetailView() {
           </div>
         </div>
 
-        <div className="mt-8 grid grid-cols-2 gap-3 w-full max-w-md text-left">
+        <div className="mt-8 grid grid-cols-1 gap-3 w-full max-w-md text-left">
           <div className="p-3.5 rounded-lg bg-app-panel border border-app-line">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold text-app-safe uppercase tracking-wider">
               <Network className="h-3.5 w-3.5" /> Claim Network Topology
             </div>
             <p className="text-[11px] text-app-subtle mt-1">HeteroGraphSAGE relational links & shared adjuster hubs</p>
           </div>
-          <div className="p-3.5 rounded-lg bg-app-panel border border-app-line">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-app-primary uppercase tracking-wider">
-              <Scale className="h-3.5 w-3.5" /> Symbolic Inference
-            </div>
-            <p className="text-[11px] text-app-subtle mt-1">Propositional deduction via the 9 laws of inference</p>
-          </div>
         </div>
       </div>
     );
   }
 
-  const { metadata, riskScore, anomalies, modelScores, investigatorNotes, isPinned, lastAnalyzedAt, proofTrace = [], rulesFired = [] } = selectedClaim;
+  const { metadata, riskScore, anomalies, modelScores, investigatorNotes, isPinned, lastAnalyzedAt } = selectedClaim;
 
   // Extract GNN anomaly finding
   const gnnAnomaly = anomalies?.find((a: any) => a.pillar === 'gnn');
@@ -275,15 +310,39 @@ export function ClaimDetailView() {
           </section>
         )}
 
+        <section className="rounded-xl border border-app-line bg-app-panel p-4">
+          <div className="flex items-center gap-2">
+            <ImageIcon className="h-4 w-4 text-app-primary" />
+            <h3 className="text-[11px] font-bold uppercase tracking-wider text-app-muted">Claim crop image</h3>
+            <span className="rounded-full bg-app-canvas px-2 py-0.5 text-[10px] text-app-subtle">Rice / Maize reference</span>
+          </div>
+          {cropHealthLoading && <p className="mt-3 text-xs text-app-muted">Loading crop reference…</p>}
+          {cropHealthError && !cropHealthLoading && <p className="mt-3 rounded-lg bg-app-review-soft p-3 text-xs text-app-review">{cropHealthError}</p>}
+          {!cropHealthLoading && !cropHealthError && cropHealthReference && (
+            <div className="mt-3 grid gap-4 sm:grid-cols-[minmax(0,240px)_1fr]">
+              <img src={`${API_BASE_URL}${cropHealthReference.image_url}`} alt={`${cropHealthReference.crop_type} reference crop image: ${cropHealthReference.condition}`} className="aspect-[4/3] w-full rounded-lg border border-app-line object-cover" />
+              <div className="flex flex-col justify-center">
+                <p className="text-sm font-semibold text-app-ink">{cropHealthReference.crop_type} · {cropHealthReference.condition}</p>
+                <p className={`mt-1 text-xs font-medium ${cropHealthReference.status === 'Healthy' ? 'text-app-safe' : 'text-app-review'}`}>Reference class: {cropHealthReference.status}</p>
+                <p className="mt-1 text-xs text-app-muted">Claim risk: {cropHealthReference.risk_score.toFixed(1)} / 100 · reference class confidence: {Math.round(cropHealthReference.confidence * 100)}%</p>
+                <p className="mt-3 rounded-lg bg-app-canvas p-3 text-[11px] leading-5 text-app-subtle">{cropHealthReference.assignment_note}</p>
+              </div>
+            </div>
+          )}
+          {!cropHealthLoading && !cropHealthError && !cropHealthReference && selectedClaim && !['rice', 'maize'].includes(metadata.cropType.toLowerCase()) && (
+            <p className="mt-3 text-xs text-app-muted">The available reference photo collection covers Rice and Maize. This claim is for {metadata.cropType}.</p>
+          )}
+        </section>
+
         {/* ── EXPLAINABILITY & SYMBOLIC LOGICAL PROOF ───────────────────────── */}
         <div className="space-y-6">
           <div className="flex items-center justify-between border-b border-app-line pb-2">
             <h3 className="font-heading text-sm font-bold uppercase tracking-wider text-app-ink flex items-center gap-2">
               <Layers className="h-4 w-4 text-app-primary" />
-              <span>Deductive & Topological Explainability</span>
+              <span>Network Explainability</span>
             </h3>
             <span className="text-xs text-app-subtle font-mono">
-              Combined model score • Classical Symbolic Inference (9 Laws)
+              Network relationships and model evidence
             </span>
           </div>
 
@@ -377,93 +436,7 @@ export function ClaimDetailView() {
               )}
             </div>
 
-            {/* ═════════════════════════════════════════════════════════════════
-                PILLAR 2: LOGICAL PROOF PANEL (Symbolic Inference Layer)
-               ═════════════════════════════════════════════════════════════════ */}
-            <div className="rounded-xl border border-app-line bg-app-panel p-5 shadow-sm space-y-4 relative overflow-hidden">
-              <div className="absolute top-0 left-0 bottom-0 w-1 bg-app-primary-fill" />
 
-              {/* Header */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-app-line pb-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-app-primary-soft text-app-primary">
-                    <Scale className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <h4 className="font-heading font-bold text-base text-app-ink flex items-center gap-2">
-                      2. Logical Proof (Laws of Inference)
-                    </h4>
-                    <p className="text-xs text-app-subtle font-mono">
-                      Propositional Calculus • 9 Deductive Laws • Step-by-Step Proof Trace
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <span className="rounded-full bg-app-primary-soft px-2.5 py-1 text-xs font-mono font-bold text-app-primary">
-                    {rulesFired.length} Rules Fired
-                  </span>
-                </div>
-              </div>
-
-              {/* Rules Fired Tags */}
-              {rulesFired.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  <span className="text-[10px] font-mono uppercase text-app-subtle mr-1">
-                    Inference Rules:
-                  </span>
-                  {rulesFired.map((ruleName, idx) => (
-                    <span
-                      key={idx}
-                      className="inline-flex items-center rounded-md bg-app-canvas px-2 py-0.5 text-[11px] font-mono font-semibold text-app-ink border border-app-line"
-                    >
-                      {ruleName}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {/* Numbered Logical Proof Trace Steps */}
-              {proofTrace.length > 0 ? (
-                <div className="space-y-2.5 pt-2">
-                  <span className="text-[10px] font-mono uppercase text-app-subtle block">
-                    Sequential Deduction Steps:
-                  </span>
-                  <div className="space-y-2">
-                    {proofTrace.map((step, idx) => {
-                      const colonIdx = step.indexOf(':');
-                      const rulePrefix = colonIdx !== -1 ? step.substring(0, colonIdx) : '';
-                      const stepContent = colonIdx !== -1 ? step.substring(colonIdx + 1).trim() : step;
-
-                      return (
-                        <div
-                          key={idx}
-                          className="flex items-start gap-3 rounded-lg border border-app-line bg-app-canvas p-3 transition-colors hover:bg-app-panel"
-                        >
-                          <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-app-safe-soft text-app-safe font-mono text-[11px] font-bold mt-0.5">
-                            {idx + 1}
-                          </div>
-                          <div className="flex-1 space-y-1">
-                            {rulePrefix && (
-                              <div className="text-[11px] font-mono font-bold text-app-primary uppercase tracking-wide">
-                                {rulePrefix}
-                              </div>
-                            )}
-                            <div className="font-mono text-xs text-app-ink leading-relaxed break-words">
-                              {stepContent}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : (
-                <p className="text-xs text-app-subtle italic">
-                  No symbolic inference proof steps recorded for this claim.
-                </p>
-              )}
-            </div>
 
           </div>
         </div>
@@ -489,7 +462,7 @@ export function ClaimDetailView() {
           />
 
           <div className="flex items-center justify-between text-[11px] text-app-subtle font-mono pt-1">
-            <span>Audit Trail Engine: AgriGuard Risk Scores + Symbolic Logic</span>
+            <span>Audit Trail Engine: AgriGuard Risk Scores</span>
             <span>CLU: {metadata.parcel.cluTractId}</span>
           </div>
         </div>

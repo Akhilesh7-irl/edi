@@ -28,15 +28,25 @@ import {
   Sun,
   Moon,
   Upload,
-  BookOpenCheck,
   Leaf,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { NetworkGraphPanel } from './NetworkGraphPanel';
 import { AnalyticsPanel } from './AnalyticsPanel';
 import { DatasetImportPanel } from './DatasetImportPanel';
-import { InferenceLawsPanel } from './InferenceLawsPanel';
 import { CropHealthDemoPanel } from './CropHealthDemoPanel';
 
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+
+type CropHealthReference = {
+  crop_type: string;
+  risk_score: number;
+  status: string;
+  condition: string;
+  confidence: number;
+  image_url: string;
+  assignment_note: string;
+};
 
 
 export function DashboardLayout() {
@@ -57,7 +67,10 @@ export function DashboardLayout() {
     refetchClaims,
   } = useClaims();
 
-  const [activeTab, setActiveTab] = useState<'claims' | 'analytics' | 'network' | 'import' | 'laws' | 'cvHealth'>('claims');
+  const [activeTab, setActiveTab] = useState<'claims' | 'analytics' | 'network' | 'import' | 'cvHealth'>('claims');
+  const [cropHealthReference, setCropHealthReference] = useState<CropHealthReference | null>(null);
+  const [cropHealthLoading, setCropHealthLoading] = useState(false);
+  const [cropHealthError, setCropHealthError] = useState('');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light';
@@ -65,6 +78,31 @@ export function DashboardLayout() {
     if (saved === 'light' || saved === 'dark') return saved;
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
+
+  useEffect(() => {
+    const claimId = selectedClaim?.metadata.claimId;
+    const crop = selectedClaim?.metadata.cropType?.toLowerCase();
+    setCropHealthReference(null);
+    setCropHealthError('');
+    if (!claimId || (crop !== 'rice' && crop !== 'maize')) {
+      setCropHealthLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setCropHealthLoading(true);
+    fetch(`${API_BASE_URL}/claims/${encodeURIComponent(claimId)}/crop-health`, { signal: controller.signal })
+      .then(async (response) => {
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.detail || `Could not load crop reference image (${response.status}).`);
+        return body as CropHealthReference;
+      })
+      .then(setCropHealthReference)
+      .catch((error) => {
+        if (error.name !== 'AbortError') setCropHealthError(error instanceof Error ? error.message : 'Could not load crop reference image.');
+      })
+      .finally(() => { if (!controller.signal.aborted) setCropHealthLoading(false); });
+    return () => controller.abort();
+  }, [selectedClaim?.metadata.claimId, selectedClaim?.metadata.cropType]);
   const [tablePage, setTablePage] = useState(0);
   const pageSize = 50;
   const visibleClaims = filteredClaims.slice(tablePage * pageSize, (tablePage + 1) * pageSize);
@@ -94,8 +132,8 @@ export function DashboardLayout() {
   const activeTiers = state.filters.tiers;
   const isAllTiersActive = activeTiers.length === 0;
   const exportClaims = () => {
-    const columns = ['Claim ID','Policy','Producer','Assessor','District','Taluka','Crop','Peril','Claim amount INR','Risk score','Triage','Rule flag'];
-    const rows = filteredClaims.map((c) => [c.metadata.claimId,c.metadata.policyNumber,c.metadata.farmerName,c.metadata.assessorName,c.metadata.parcel.district,c.metadata.parcel.taluka,c.metadata.cropType,c.metadata.perilType,c.metadata.claimAmountInr,c.riskScore.composite * 100,c.riskScore.tier,c.riskFlag ?? 0]);
+    const columns = ['Claim ID','Policy','Producer','Assessor','District','Taluka','Crop','Peril','Claim amount INR','Risk score','Triage'];
+    const rows = filteredClaims.map((c) => [c.metadata.claimId,c.metadata.policyNumber,c.metadata.farmerName,c.metadata.assessorName,c.metadata.parcel.district,c.metadata.parcel.taluka,c.metadata.cropType,c.metadata.perilType,c.metadata.claimAmountInr,c.riskScore.composite * 100,c.riskScore.tier]);
     const csv = [columns, ...rows].map((row) => row.map((cell) => `"${String(cell ?? '').replaceAll('"','""')}"`).join(',')).join('\r\n');
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
     const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'agriguard-claims.csv'; anchor.click(); URL.revokeObjectURL(url);
@@ -205,17 +243,6 @@ export function DashboardLayout() {
               {!sidebarCollapsed && <span className="dashboard-sidebar-label">Import Dataset</span>}
             </button>
 
-            <button
-              onClick={() => { setActiveTab('laws'); toggleDetailPanel(false); toggleNetworkPanel(false); }}
-              className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-[12px] font-medium transition-colors ${
-                activeTab === 'laws'
-                  ? 'bg-white/10 text-white shadow-sm ring-1 ring-white/10'
-                  : 'text-white/65 hover:bg-white/5 hover:text-white'
-              }`}
-            >
-              <BookOpenCheck size={16} className={activeTab === 'laws' ? 'text-[#B8E3C2]' : 'text-[#ABD9BD]'} />
-              {!sidebarCollapsed && <span className="dashboard-sidebar-label">Inference Laws</span>}
-            </button>
           </nav>
 
           {/* Quick Metrics Summary Sidebar Widget */}
@@ -347,8 +374,6 @@ export function DashboardLayout() {
           <CropHealthDemoPanel />
         ) : activeTab === 'import' ? (
           <DatasetImportPanel onOpenDashboard={() => { void openImportedPortfolio(); }} />
-        ) : activeTab === 'laws' ? (
-          <InferenceLawsPanel />
         ) : <>
         {/* Filter & Toolbar Row */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-app-line bg-app-panel px-6 py-3">
@@ -599,14 +624,6 @@ export function DashboardLayout() {
                                   Signal:{gnnCount}
                                 </span>
                               )}
-                              {claim.rulesFired && claim.rulesFired.length > 0 && (
-                                <span
-                                  className="rounded-full bg-app-primary-soft text-app-primary px-2 py-0.5 font-semibold"
-                                  title={`Rules: ${claim.rulesFired.join(', ')}`}
-                                >
-                                  Logic:{claim.rulesFired.length}
-                                </span>
-                              )}
                             </div>
                           </td>
 
@@ -710,7 +727,7 @@ export function DashboardLayout() {
                       Risk Engine Breakdown
                     </h4>
 
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       {/* Independent model score cards */}
                       <div className="rounded-2xl border border-app-line bg-app-panel p-4 text-center shadow-[0_4px_18px_rgba(24,40,28,0.035)]">
                         <div className="w-1 h-6 bg-app-safe rounded-full mx-auto mb-2"></div>
@@ -750,32 +767,34 @@ export function DashboardLayout() {
                         </div>
                       </div>
 
-                      {/* Symbolic Inference Rules Card */}
-                      <div className="rounded-2xl border border-app-line bg-app-panel p-4 text-center shadow-[0_4px_18px_rgba(24,40,28,0.035)]">
-                        <div className="w-1 h-6 bg-app-primary-fill rounded-full mx-auto mb-2"></div>
-                        <span className="text-[10px] font-semibold text-app-primary uppercase block tracking-wider">
-                          Symbolic Proof
-                        </span>
-                        <span className="font-mono text-xl font-bold text-app-ink mt-1 block">
-                          {selectedClaim.rulesFired?.length || 0} Rules
-                        </span>
-                        <span className="text-[10px] text-app-muted font-mono block mt-2 truncate">
-                          {selectedClaim.rulesFired && selectedClaim.rulesFired.length > 0
-                            ? selectedClaim.rulesFired.slice(0, 2).join(', ')
-                            : 'Laws of inference'}
-                        </span>
-                      </div>
                     </div>
                     <p className="text-[10px] text-app-muted">GraphSAGE, NLP, and CV are independent 0–100 model scores. Missing modality inputs are shown as unavailable.</p>
                   </div>
 
-                  <div className="px-6 py-5 space-y-3 border-b border-app-line">
-                    <div className="flex items-center justify-between">
-                      <h4 className="font-heading text-sm font-semibold text-app-ink">Discrete Mathematics proof trace</h4>
-                      <span className="text-[10px] text-app-muted">Premise-based deductions</span>
+                  <section className="px-6 py-5 space-y-3 border-b border-app-line">
+                    <div className="flex items-center gap-2">
+                      <ImageIcon className="h-4 w-4 text-app-primary" />
+                      <h4 className="font-heading text-sm font-semibold text-app-ink">Claim crop image</h4>
+                      <span className="rounded-full bg-app-canvas px-2 py-0.5 text-[10px] text-app-muted">Rice / Maize reference</span>
                     </div>
-                    {selectedClaim.proofTrace.length ? <ol className="space-y-2">{selectedClaim.proofTrace.map((step, index) => <li key={`${index}-${step}`} className="flex gap-3 rounded-lg bg-app-canvas p-3 text-xs leading-relaxed text-app-muted"><span className="font-mono font-bold text-app-primary">{String(index + 1).padStart(2, '0')}</span><span>{step}</span></li>)}</ol> : <p className="rounded-lg bg-app-canvas p-3 text-xs text-app-muted">No configured inference rule fired. This is not a proof that the claim is risk-free.</p>}
-                  </div>
+                    {cropHealthLoading && <p className="text-xs text-app-muted">Loading crop reference…</p>}
+                    {cropHealthError && !cropHealthLoading && <p className="rounded-lg bg-app-review-soft p-3 text-xs text-app-review">{cropHealthError}</p>}
+                    {!cropHealthLoading && !cropHealthError && cropHealthReference && (
+                      <div className="grid gap-4 sm:grid-cols-[minmax(0,240px)_1fr]">
+                        <img src={`${API_BASE_URL}${cropHealthReference.image_url}`} alt={`${cropHealthReference.crop_type} reference crop image: ${cropHealthReference.condition}`} className="aspect-[4/3] w-full rounded-lg border border-app-line object-cover" />
+                        <div className="flex flex-col justify-center">
+                          <p className="text-sm font-semibold text-app-ink">{cropHealthReference.crop_type} · {cropHealthReference.condition}</p>
+                          <p className={`mt-1 text-xs font-medium ${cropHealthReference.status === 'Healthy' ? 'text-app-safe' : 'text-app-review'}`}>Reference class: {cropHealthReference.status}</p>
+                          <p className="mt-1 text-xs text-app-muted">Claim risk: {cropHealthReference.risk_score.toFixed(1)} / 100 · reference class confidence: {Math.round(cropHealthReference.confidence * 100)}%</p>
+                          <p className="mt-3 rounded-lg bg-app-canvas p-3 text-[11px] leading-5 text-app-subtle">{cropHealthReference.assignment_note}</p>
+                        </div>
+                      </div>
+                    )}
+                    {!cropHealthLoading && !cropHealthError && !cropHealthReference && selectedClaim && !['rice', 'maize'].includes(selectedClaim.metadata.cropType.toLowerCase()) && (
+                      <p className="text-xs text-app-muted">The available reference photo collection covers Rice and Maize. This claim is for {selectedClaim.metadata.cropType}.</p>
+                    )}
+                  </section>
+
 
                   {/* Anomaly Explainability Cards */}
                   <div className="px-6 py-5 space-y-4 border-b border-app-line">

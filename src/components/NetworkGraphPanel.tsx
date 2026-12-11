@@ -11,24 +11,11 @@ import {
   RotateCcw,
   Eye,
   Loader2,
-  Image as ImageIcon,
   Pin as PinIcon,
   X,
 } from 'lucide-react';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
-
-type FarmerEvidenceImage = {
-  claim_id: string | null;
-  crop_type: string;
-  image_url: string;
-  source: 'risk_banded_showcase_sample';
-  status?: string;
-  condition?: string;
-  confidence?: number;
-  risk_score?: number;
-  risk_tier?: string;
-};
 
 /**
  * Deterministic string hash for position seeding (no Math.random)
@@ -129,10 +116,6 @@ export function NetworkGraphPanel({
   const [hoveredEdge, setHoveredEdge] = useState<any>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedFarmerId, setSelectedFarmerId] = useState<string | null>(null);
-  const [farmerTab, setFarmerTab] = useState<'overview' | 'images'>('overview');
-  const [farmerImages, setFarmerImages] = useState<FarmerEvidenceImage[]>([]);
-  const [farmerImagesLoading, setFarmerImagesLoading] = useState(false);
-  const [farmerImagesError, setFarmerImagesError] = useState('');
   const [pinnedFarmerIds, setPinnedFarmerIds] = useState<string[]>(() => {
     try {
       return JSON.parse(localStorage.getItem('agriguard-pinned-farmers') || '[]');
@@ -196,6 +179,14 @@ export function NetworkGraphPanel({
   const selectedFarmer = selectedFarmerClaims[0]?.metadata;
 
   useEffect(() => {
+    if (!selectedFarmerId) return;
+    const hasCropImageClaim = selectedFarmerClaims.some((claim: any) => ['rice', 'maize'].includes(String(claim.metadata.cropType).toLowerCase()));
+    if (hasCropImageClaim) {
+      setPinnedFarmerIds((current) => current.includes(selectedFarmerId) ? current : [...current, selectedFarmerId]);
+    }
+  }, [selectedFarmerId, selectedFarmerClaims]);
+
+  useEffect(() => {
     localStorage.setItem('agriguard-pinned-farmers', JSON.stringify(pinnedFarmerIds));
   }, [pinnedFarmerIds]);
 
@@ -204,31 +195,6 @@ export function NetworkGraphPanel({
       ? current.filter((id) => id !== farmerId)
       : [...current, farmerId]);
   };
-
-  useEffect(() => {
-    if (!selectedFarmerId) return;
-    let cancelled = false;
-    setFarmerImagesLoading(true);
-    setFarmerImagesError('');
-    setFarmerImages([]);
-    fetch(`${API_BASE_URL}/farmers/${encodeURIComponent(selectedFarmerId)}/images`)
-      .then(async (response) => {
-        const body = await response.json();
-        if (!response.ok) throw new Error(body.detail || `Could not load farmer images (${response.status}).`);
-        return body as { images: FarmerEvidenceImage[]; showcase_image_assigned?: boolean };
-      })
-      .then((body) => {
-        if (!cancelled) {
-          setFarmerImages(body.images || []);
-          if (body.showcase_image_assigned) {
-            setPinnedFarmerIds((current) => current.includes(selectedFarmerId) ? current : [...current, selectedFarmerId]);
-          }
-        }
-      })
-      .catch((error) => { if (!cancelled) setFarmerImagesError(error instanceof Error ? error.message : 'Could not load farmer images.'); })
-      .finally(() => { if (!cancelled) setFarmerImagesLoading(false); });
-    return () => { cancelled = true; };
-  }, [selectedFarmerId]);
 
   const { nodes, edges, nodePositions } = useMemo(() => {
     if (!activeGraph || !activeGraph.nodes || activeGraph.nodes.length === 0) {
@@ -678,7 +644,6 @@ export function NetworkGraphPanel({
                     }
                     if (node.kind === 'farmer' || node.type === 'farmer') {
                       setSelectedFarmerId(node.id);
-                      setFarmerTab('overview');
                     }
                   }}
                   className="cursor-pointer"
@@ -796,16 +761,8 @@ export function NetworkGraphPanel({
                 <button type="button" onClick={() => setSelectedFarmerId(null)} className="rounded-lg border border-app-line p-2 text-app-muted hover:bg-app-panel-soft hover:text-app-ink" aria-label="Close farmer profile"><X size={16} /></button>
               </div>
             </header>
-            <div className="flex border-b border-app-line px-4">
-              {(['overview', 'images'] as const).map((tab) => (
-                <button key={tab} type="button" onClick={() => setFarmerTab(tab)} className={`border-b-2 px-3 py-2.5 text-xs font-semibold capitalize ${farmerTab === tab ? 'border-app-primary text-app-primary' : 'border-transparent text-app-muted hover:text-app-ink'}`}>
-                  {tab === 'images' ? `Crop images${farmerImages.length ? ` (${farmerImages.length})` : ''}` : 'Overview'}
-                </button>
-              ))}
-            </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-4">
-              {farmerTab === 'overview' ? (
-                <div className="space-y-4">
+              <div className="space-y-4">
                   <div className="grid grid-cols-2 gap-2">
                     <div className="rounded-xl border border-app-line bg-app-canvas p-3"><p className="text-[10px] uppercase tracking-wide text-app-muted">District</p><p className="mt-1 text-sm font-medium">{selectedFarmer?.parcel?.district || '—'}</p></div>
                     <div className="rounded-xl border border-app-line bg-app-canvas p-3"><p className="text-[10px] uppercase tracking-wide text-app-muted">Land holding</p><p className="mt-1 text-sm font-medium">{selectedFarmer?.parcel?.insuredAcres ?? '—'} acres</p></div>
@@ -819,27 +776,7 @@ export function NetworkGraphPanel({
                       {!selectedFarmerClaims.length && <p className="text-xs text-app-muted">No claims for this farmer in the current view.</p>}
                     </div>
                   </div>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex items-start gap-2 rounded-xl border border-app-line bg-app-canvas p-3 text-[11px] leading-4 text-app-muted"><ImageIcon size={15} className="mt-0.5 shrink-0 text-app-primary" /><p>Rice and maize photos from the crop-health dataset only. Samples are assigned to demo farmer profiles by fraud-risk band for presentation; they are not farmer uploads, and fraud risk does not predict crop disease.</p></div>
-                  {farmerImagesLoading && <div className="flex items-center gap-2 py-6 text-xs text-app-muted"><Loader2 size={15} className="animate-spin" />Loading uploaded images…</div>}
-                  {farmerImagesError && !farmerImagesLoading && <p className="rounded-lg bg-app-review-soft p-3 text-xs text-app-review">{farmerImagesError}</p>}
-                  {!farmerImagesLoading && !farmerImagesError && farmerImages.length === 0 && <div className="rounded-xl border border-dashed border-app-line p-6 text-center"><ImageIcon size={22} className="mx-auto text-app-muted" /><p className="mt-2 text-sm font-medium">No crop sample available</p><p className="mt-1 text-xs text-app-muted">Prepare the Rice/Maize crop-health showcase to display its dataset photos here.</p></div>}
-                  <div className="grid grid-cols-2 gap-3">
-                    {farmerImages.map((image) => {
-                      return <figure key={image.claim_id || image.image_url} className="overflow-hidden rounded-xl border border-app-line bg-app-canvas">
-                        <img src={`${API_BASE_URL}${image.image_url}`} alt={`${image.crop_type} crop-health dataset sample: ${image.status}, ${image.condition}`} className="aspect-square w-full object-cover" loading="lazy" />
-                        <figcaption className="space-y-1 p-2">
-                          <p className="truncate text-[10px] font-semibold">Rice/Maize dataset sample</p>
-                          <p className="truncate text-[10px] text-app-muted">{image.crop_type}{image.condition ? ` · ${image.condition}` : ''}</p>
-                          <p className={`text-[10px] font-medium ${image.status === 'Healthy' ? 'text-app-safe' : 'text-app-review'}`}>CV sample: {image.status} · {Math.round((image.confidence || 0) * 100)}% class confidence</p>
-                        </figcaption>
-                      </figure>;
-                    })}
-                  </div>
-                </div>
-              )}
+              </div>
             </div>
           </section>
         )}
